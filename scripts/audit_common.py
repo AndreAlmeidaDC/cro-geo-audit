@@ -2,6 +2,7 @@
 """Shared safe HTTP helpers for CRO/GEO evidence collection."""
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import socket
 import ssl
@@ -12,7 +13,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 
 MAX_RESPONSE_BYTES = 5_000_000
-USER_AGENT = "CROGeoEvidenceBot/3.0 (+https://github.com/AndreAlmeidaDC/cro-geo-audit)"
+USER_AGENT = "CROGeoEvidenceBot/3.1 (+https://github.com/AndreAlmeidaDC/cro-geo-audit)"
 
 
 @dataclass
@@ -72,6 +73,58 @@ def validate_public_url(value: str, allow_private: bool = False) -> str:
     return url
 
 
+def _connect_checked(host: str, port: int, timeout, source_address=None) -> socket.socket:
+    """Connect to the very address that was validated, which closes the DNS-rebinding gap."""
+    error: OSError | None = None
+    for family, kind, protocol, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        if not ipaddress.ip_address(address[0]).is_global:
+            raise ValueError(f"non-global address blocked at connection time: {address[0]}")
+        sock = socket.socket(family, kind, protocol)
+        try:
+            if isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            sock.close()
+            error = exc
+    raise error or OSError(f"No address resolved for {host}")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _connect_checked(self.host, self.port, self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        raw = _connect_checked(self.host, self.port, self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext):
+        super().__init__(context=context)
+        self._pinned_context = context
+
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._pinned_context)
+
+
+def _handlers(context: ssl.SSLContext, allow_private: bool) -> list:
+    """Pin direct connections. With a configured proxy, the proxy resolves the name."""
+    if allow_private or urllib.request.getproxies().keys() & {"http", "https", "all"}:
+        return [urllib.request.HTTPSHandler(context=context)]
+    return [_PinnedHTTPHandler(), _PinnedHTTPSHandler(context)]
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, allow_private: bool = False, max_redirects: int = 8):
         super().__init__()
@@ -88,12 +141,16 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+def _is_https(url: str | None) -> bool:
+    return bool(url) and urllib.parse.urlsplit(url).scheme == "https"
+
+
 def fetch_text(value: str, *, timeout: float = 15, allow_private: bool = False,
                max_bytes: int = MAX_RESPONSE_BYTES, method: str = "GET") -> FetchResult:
     requested = validate_public_url(value, allow_private=allow_private)
     redirect = SafeRedirectHandler(allow_private=allow_private)
     context = ssl.create_default_context()
-    opener = urllib.request.build_opener(redirect, urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(redirect, *_handlers(context, allow_private))
     request = urllib.request.Request(requested, method=method, headers={
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml,text/plain;q=0.9,*/*;q=0.5",
@@ -104,8 +161,11 @@ def fetch_text(value: str, *, timeout: float = 15, allow_private: bool = False,
             raw = response.read(max_bytes + 1)
             truncated = len(raw) > max_bytes
             raw = raw[:max_bytes]
-            content_type = response.headers.get_content_charset() or "utf-8"
-            body = raw.decode(content_type, errors="replace") if method != "HEAD" else ""
+            charset = response.headers.get_content_charset() or "utf-8"
+            try:
+                body = raw.decode(charset, errors="replace") if method != "HEAD" else ""
+            except LookupError:  # the server declared an unknown charset
+                body = raw.decode("utf-8", errors="replace")
             return FetchResult(
                 requested_url=requested,
                 final_url=response.geturl(),
@@ -113,7 +173,7 @@ def fetch_text(value: str, *, timeout: float = 15, allow_private: bool = False,
                 headers={k.lower(): v for k, v in response.headers.items()},
                 body=body,
                 elapsed_ms=round((time.perf_counter() - started) * 1000),
-                transport_verified=True,
+                transport_verified=_is_https(response.geturl()),
                 truncated=truncated,
             )
     except ssl.SSLCertVerificationError as exc:
@@ -125,13 +185,13 @@ def fetch_text(value: str, *, timeout: float = 15, allow_private: bool = False,
             requested, exc.geturl(), exc.code,
             {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {},
             raw[:max_bytes].decode("utf-8", errors="replace"),
-            round((time.perf_counter() - started) * 1000), True,
+            round((time.perf_counter() - started) * 1000), _is_https(exc.geturl()),
             "http_error", str(exc), len(raw) > max_bytes,
         )
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
         is_tls = isinstance(reason, ssl.SSLCertVerificationError)
-        return FetchResult(requested, None, None, {}, "", None, not is_tls,
+        return FetchResult(requested, None, None, {}, "", None, False,
                            "tls_verification_failed" if is_tls else "network_error", str(reason))
 
 

@@ -2,7 +2,28 @@
 
 Evidence-based website audit toolkit for CRO, UX, SEO and search/AI discovery readiness.
 
-Version `2026.09.02` removes the old universal GEO score and replaces it with source-labeled evidence, first-party measurement slots and reproducible experiments.
+Version `2026.09.02` removed the old universal GEO score and replaced it with source-labeled evidence, first-party measurement slots and reproducible experiments.
+
+## What is new in 2026.12.26
+
+- Fixed: robots.txt is evaluated by RFC 9309 (longest match, wildcards, exact agent), the same on every Python version.
+- Fixed: missing robots.txt means allowed; a refused or failing one means unknown. Error pages are no longer audited as the site.
+- Fixed: plain HTTP was reported as verified transport. DNS rebinding between check and connection is closed for direct connections.
+- Added: noindex, nosnippet and X-Robots-Tag evidence, declared sitemaps, Claude-SearchBot, Claude-User and Perplexity-User.
+- Changed: schema 3.1. `registry_verified_at` is now `registry_reviewed_at`, source `rendered_html` is now `response_html`, and page bodies left the report.
+- Updates are now scripted (`scripts/skill_update.py`): cached check, consented update and rollback, pinned origin and integrity manifest.
+
+## Updating
+
+```bash
+python3 scripts/skill_update.py check                      # read-only
+python3 scripts/skill_update.py apply --version X --yes    # after you approve
+python3 scripts/skill_update.py rollback --yes             # undo (copied installs)
+```
+
+Copies older than this version need one last manual update (`git pull` or a fresh download),
+because the script did not exist in them. Details in
+[references/version-check.md](references/version-check.md).
 
 ## Why the model changed
 

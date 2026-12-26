@@ -10,18 +10,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.parse
-import urllib.robotparser
 from collections import Counter
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any, Iterable
 
+import robots_policy
 from audit_common import evidence, fetch_text, join_origin, validate_public_url
 
-SCHEMA_VERSION = "3.0"
-CRAWLER_REGISTRY_VERIFIED_AT = "2026-09-02"
+SCHEMA_VERSION = "3.1"
+CRAWLER_REGISTRY_REVIEWED_AT = "2026-12-26"
 CRAWLERS: dict[str, dict[str, str]] = {
     "OAI-SearchBot": {
         "provider": "OpenAI",
@@ -58,10 +59,25 @@ CRAWLERS: dict[str, dict[str, str]] = {
         "purpose": "search_discovery",
         "note": "Provider crawler reference; revalidate naming and policy before operational changes.",
     },
+    "Perplexity-User": {
+        "provider": "Perplexity",
+        "purpose": "user_initiated_fetch",
+        "note": "User-initiated retrieval; revalidate how the provider treats robots rules for it.",
+    },
     "ClaudeBot": {
         "provider": "Anthropic",
-        "purpose": "provider_crawl",
-        "note": "Provider crawler reference; revalidate naming and policy before operational changes.",
+        "purpose": "model_training",
+        "note": "Training crawler; distinct from Claude-SearchBot and Claude-User.",
+    },
+    "Claude-SearchBot": {
+        "provider": "Anthropic",
+        "purpose": "search_discovery",
+        "note": "Search-quality crawler; revalidate naming and policy before operational changes.",
+    },
+    "Claude-User": {
+        "provider": "Anthropic",
+        "purpose": "user_initiated_fetch",
+        "note": "User-initiated retrieval; review separately from training and search.",
     },
     "CCBot": {
         "provider": "Common Crawl",
@@ -179,7 +195,7 @@ def _schema_types(value: Any) -> Iterable[str]:
             yield from _schema_types(value["@graph"])
 
 
-def analyze_html(html: str, page_url: str) -> dict[str, Any]:
+def analyze_html(html: str, page_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
     parser = SurfaceParser(page_url)
     try:
         parser.feed(html)
@@ -205,22 +221,23 @@ def analyze_html(html: str, page_url: str) -> dict[str, Any]:
 
     return {
         "page_url": page_url,
-        "parse": evidence("observed", "rendered_html", "high", "page", not bool(parse_error), parse_error),
+        "parse": evidence("observed", "response_html", "high", "page", not bool(parse_error), parse_error),
         "title": evidence("observed", "html_title", "high", "page", title),
         "meta_description": evidence("observed", "meta_tag", "high", "page", parser.meta.get("description", "")),
         "canonical": evidence("observed", "canonical_link", "high", "page", parser.canonical),
+        "index_controls": index_controls(parser.meta, headers or {}),
         "open_graph": evidence("observed", "meta_tags", "high", "page", {
             key: parser.meta.get(key, "") for key in ("og:title", "og:description", "og:image", "og:type")
         }),
-        "headings": evidence("observed", "rendered_html", "high", "page", {
+        "headings": evidence("observed", "response_html", "high", "page", {
             "counts": dict(sorted(levels.items())),
             "items": parser.headings[:50],
         }),
-        "visible_text": evidence("observed", "rendered_html", "medium", "page", {
+        "visible_text": evidence("observed", "response_html", "medium", "page", {
             "word_count": len(words),
             "sample": text[:500],
         }, "Word count is a surface observation, not a ranking or citation predictor."),
-        "structured_elements": evidence("observed", "rendered_html", "high", "page", {
+        "structured_elements": evidence("observed", "response_html", "high", "page", {
             "lists": parser.list_count,
             "tables": parser.table_count,
             "internal_links": parser.internal_links,
@@ -238,25 +255,67 @@ def analyze_html(html: str, page_url: str) -> dict[str, Any]:
 
 
 def analyze_robots_text(text: str, target_url: str) -> dict[str, Any]:
-    parser = urllib.robotparser.RobotFileParser()
-    parser.set_url(join_origin(target_url, "/robots.txt"))
-    parser.parse(text.splitlines())
     crawlers: dict[str, Any] = {}
     for name, info in CRAWLERS.items():
-        allowed = parser.can_fetch(name, target_url)
+        decision = robots_policy.evaluate(text, name, target_url)
         crawlers[name] = {
             **info,
-            "access": "allowed" if allowed else "blocked",
+            "access": decision["access"],
+            "matched_group": decision["group"],
+            "matched_rule": decision["rule"],
             "tested_url": target_url,
             "status": "observed",
             "source": "robots_txt",
             "confidence": "high",
         }
     return {
-        "registry_verified_at": CRAWLER_REGISTRY_VERIFIED_AT,
+        "registry_reviewed_at": CRAWLER_REGISTRY_REVIEWED_AT,
         "registry_note": "Crawler names and policies are provider-controlled and must be revalidated before changing publishing policy.",
+        "evaluation": "RFC 9309: most specific group, longest matching rule, Allow wins a tie",
+        "sitemaps": robots_policy.parse(text)[1][:50],
         "crawlers": crawlers,
     }
+
+
+def robots_section(fetch: Any, target_url: str) -> dict[str, Any]:
+    """Interpret the robots.txt response the way RFC 9309 section 2.3 describes."""
+    if fetch.status == 200:
+        return {**analyze_robots_text(fetch.body, target_url), "fetch": _fetch_summary(fetch)}
+    if fetch.status is not None and 400 <= fetch.status < 500 and fetch.status not in {401, 403, 429}:
+        return {**analyze_robots_text("", target_url), "fetch": _fetch_summary(fetch),
+                "note": f"robots.txt returned {fetch.status}: RFC 9309 treats it as no restrictions."}
+    return {
+        "fetch": _fetch_summary(fetch),
+        "registry_reviewed_at": CRAWLER_REGISTRY_REVIEWED_AT,
+        "sitemaps": [],
+        "crawlers": {name: {**info, "access": "unknown", "status": "not_measured", "confidence": "low"}
+                     for name, info in CRAWLERS.items()},
+        "note": f"robots.txt was not readable (status {fetch.status}). A 401, 403 or 429 may only mean that this "
+                "collector was refused, and RFC 9309 tells crawlers to assume a full disallow on server errors. "
+                "Access is not inferred here.",
+    }
+
+
+def _fetch_summary(fetch: Any) -> dict[str, Any]:
+    """Fetch evidence without the body, which is already analyzed elsewhere in the report."""
+    data = fetch.to_dict()
+    data["body_bytes"] = len(data.pop("body").encode("utf-8"))
+    return data
+
+
+SNIPPET_LIMITS = re.compile(r"(?:^|[\s,:])(noindex|nosnippet|none|max-snippet:\s*0)(?=$|[\s,])", re.I)
+
+
+def index_controls(meta: dict[str, str], headers: dict[str, str]) -> dict[str, Any]:
+    """Page-level controls that keep a crawlable page out of results or snippets."""
+    sources = {f"meta:{key}": meta[key] for key in ("robots", "googlebot", "bingbot") if meta.get(key)}
+    if headers.get("x-robots-tag"):
+        sources["header:x-robots-tag"] = headers["x-robots-tag"]
+    restrictive = {key: value for key, value in sources.items() if SNIPPET_LIMITS.search(value)}
+    return evidence("observed", "meta_tags_and_headers", "high", "page",
+                    {"directives": sources, "restrictive": restrictive},
+                    "noindex removes a page from results; nosnippet and max-snippet:0 also limit its use in "
+                    "generative search features. A crawler blocked by robots.txt never sees these directives.")
 
 
 def measurement_source_status() -> dict[str, dict[str, str]]:
@@ -317,8 +376,8 @@ def _recommendations(page: dict[str, Any], robots: dict[str, Any], page_fetch: d
     if not page_fetch.get("transport_verified", False):
         recommendations.append({
             "priority": "critical", "category": "transport", "status": "observed",
-            "evidence": page_fetch.get("error_type") or "unverified transport",
-            "recommendation": "Fix certificate validation or transport before trusting content collected from this origin.",
+            "evidence": page_fetch.get("error_type") or "page served without verified TLS",
+            "recommendation": "Serve the page over HTTPS with a valid certificate before trusting content collected from this origin.",
             "expected_measurement": "Repeat the verified fetch and record a successful TLS handshake.",
         })
     if not page["title"]["value"]:
@@ -342,6 +401,14 @@ def _recommendations(page: dict[str, Any], robots: dict[str, Any], page_fetch: d
             "recommendation": "Repair invalid JSON-LD and validate that marked-up claims match visible content.",
             "expected_measurement": "Run type-specific structured-data validation after the fix.",
         })
+    restrictive = page["index_controls"]["value"]["restrictive"]
+    if restrictive:
+        recommendations.append({
+            "priority": "high", "category": "index_controls", "status": "observed",
+            "evidence": restrictive,
+            "recommendation": "Confirm the owner intends to keep this page out of results or snippets. Do not change it automatically.",
+            "expected_measurement": "After approval, re-fetch the page and check it with the search engine's URL inspection tool.",
+        })
     blocked_search = [name for name, item in robots.get("crawlers", {}).items()
                       if item.get("access") == "blocked" and item.get("purpose") in {"search_discovery", "search_indexing"}]
     if blocked_search:
@@ -361,22 +428,12 @@ def run_audit(url: str, brand: str, category: str, competitors: list[str], local
     robots_fetch = fetch_text(join_origin(target, "/robots.txt"), timeout=timeout, allow_private=allow_private)
     sitemap_fetch = fetch_text(join_origin(target, "/sitemap.xml"), timeout=timeout, allow_private=allow_private)
 
-    if page_fetch.body:
-        page = analyze_html(page_fetch.body, page_fetch.final_url or target)
+    if page_fetch.body and page_fetch.status is not None and page_fetch.status < 400:
+        page = analyze_html(page_fetch.body, page_fetch.final_url or target, page_fetch.headers)
     else:
-        page = {"status": evidence("not_measured", "rendered_html", "low", "page", None,
-                                   "Page body was unavailable; HTML signals were not analyzed.")}
-    if robots_fetch.status == 200 and robots_fetch.body:
-        robots = analyze_robots_text(robots_fetch.body, page_fetch.final_url or target)
-        robots["fetch"] = robots_fetch.to_dict()
-    else:
-        robots = {
-            "fetch": robots_fetch.to_dict(),
-            "registry_verified_at": CRAWLER_REGISTRY_VERIFIED_AT,
-            "crawlers": {name: {**info, "access": "unknown", "status": "not_measured", "confidence": "low"}
-                         for name, info in CRAWLERS.items()},
-            "note": "robots.txt could not be retrieved successfully. Access is unknown; do not infer allowed or blocked.",
-        }
+        page = {"status": evidence("not_measured", "response_html", "low", "page", None,
+                                   f"No usable page (status {page_fetch.status}); an error page is not analyzed as the site.")}
+    robots = robots_section(robots_fetch, page_fetch.final_url or target)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -390,7 +447,7 @@ def run_audit(url: str, brand: str, category: str, competitors: list[str], local
             "evidence_statuses": ["observed", "measured", "inferred", "not_measured"],
         },
         "target": target,
-        "transport": page_fetch.to_dict(),
+        "transport": _fetch_summary(page_fetch),
         "robots": robots,
         "sitemap": evidence(
             "observed" if sitemap_fetch.status is not None else "not_measured",

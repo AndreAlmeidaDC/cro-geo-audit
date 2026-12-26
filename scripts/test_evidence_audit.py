@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import http.server
 import json
 import socket
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,6 +16,7 @@ sys.path.insert(0, str(HERE))
 
 import audit_common
 import geo_audit
+import robots_policy
 import technical_audit
 import seo_meta_check
 
@@ -128,6 +132,83 @@ Disallow: /private/
         self.assertEqual(sources['analytics']['status'], 'not_measured')
         self.assertEqual(sources['assistant_experiments']['status'], 'not_measured')
         self.assertIn('preferred', sources['google_search_console']['note'].lower())
+
+    def test_robots_rules_follow_rfc_9309(self) -> None:
+        check = robots_policy.evaluate
+        cases = [
+            ('User-agent: *\nDisallow: /\nAllow: /public/', '/public/x', 'allowed'),
+            ('User-agent: *\nDisallow: /*.pdf$', '/a/b.pdf', 'blocked'),
+            ('User-agent: *\nDisallow: /*.pdf$', '/a/b.pdf?x=1', 'allowed'),
+            ('User-agent: Google\nDisallow: /', '/a', 'allowed'),
+            ('User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nDisallow:', '/a', 'allowed'),
+            ('User-agent: GPTBot\nUser-agent: Googlebot\nDisallow: /', '/a', 'blocked'),
+            ('User-agent: *\nAllow: /page\nDisallow: /page', '/page', 'allowed'),
+            ('User-agent: *\nDisallow: /caf%C3%A9', '/café', 'blocked'),
+            ('', '/a', 'allowed'),
+        ]
+        for robots, path, expected in cases:
+            self.assertEqual(check(robots, 'Googlebot', 'https://e.com' + path)['access'], expected, (robots, path))
+        self.assertEqual(robots_policy.parse('Sitemap: https://e.com/s.xml')[1], ['https://e.com/s.xml'])
+
+    def test_wildcards_do_not_backtrack(self) -> None:
+        started = time.perf_counter()
+        robots_policy.evaluate('User-agent: *\nDisallow: /' + '*a' * 2000 + 'b', 'x', 'https://e.com/' + 'a' * 5000)
+        self.assertLess(time.perf_counter() - started, 2)
+
+    def test_missing_robots_means_allowed_and_server_error_means_unknown(self) -> None:
+        def section(status):
+            fetch = audit_common.FetchResult('https://e.com/robots.txt', None, status, {}, '', None, True)
+            return geo_audit.robots_section(fetch, 'https://e.com/')['crawlers']['Googlebot']['access']
+        self.assertEqual(section(404), 'allowed')
+        for status in (401, 403, 429, 503):
+            self.assertEqual(section(status), 'unknown')
+        self.assertEqual(section(None), 'unknown')
+
+    def test_noindex_and_nosnippet_are_reported(self) -> None:
+        controls = geo_audit.index_controls
+        self.assertTrue(controls({'robots': 'noindex, follow'}, {})['value']['restrictive'])
+        self.assertTrue(controls({}, {'x-robots-tag': 'googlebot: nosnippet'})['value']['restrictive'])
+        self.assertFalse(controls({'robots': 'index, follow, max-snippet:-1'}, {})['value']['restrictive'])
+
+    def test_dns_rebinding_is_blocked_at_connection_time(self) -> None:
+        def answer(address):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (address, 443))]
+        with mock.patch('urllib.request.getproxies', return_value={}), \
+                mock.patch('socket.getaddrinfo', side_effect=[answer('93.184.216.34'), answer('127.0.0.1')]), \
+                mock.patch('socket.socket') as sock:
+            result = audit_common.fetch_text('https://rebind.example')
+        self.assertIn('non-global address blocked at connection time', result.error)
+        sock.assert_not_called()
+
+    def test_error_page_is_not_analyzed_as_the_site(self) -> None:
+        fetch = audit_common.FetchResult('https://e.com', 'https://e.com/', 403, {}, '<title>Denied</title>', 1, True)
+        page = seo_meta_check.analyze_fetches([fetch])['pages'][0]
+        self.assertEqual(page['surface']['status']['status'], 'not_measured')
+
+    def test_pinned_connection_fetches_a_page(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=bogus')
+                self.end_headers()
+                self.wfile.write(b'<title>ok</title>')
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        public = mock.Mock(is_global=True)
+        with mock.patch('urllib.request.getproxies', return_value={}), \
+                mock.patch.object(audit_common.ipaddress, 'ip_address', return_value=public):
+            result = audit_common.fetch_text(f'http://127.0.0.1:{server.server_port}/')
+        self.assertEqual((result.status, result.body), (200, '<title>ok</title>'))
+        self.assertFalse(result.transport_verified)
+
+    def test_plain_http_is_not_reported_as_verified(self) -> None:
+        self.assertFalse(audit_common._is_https('http://example.com/'))
+        self.assertTrue(audit_common._is_https('https://example.com/'))
 
 
 if __name__ == '__main__':

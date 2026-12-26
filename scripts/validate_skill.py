@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2026.09.02"
+VERSION = str(json.loads((ROOT / "metadata.json").read_text(encoding="utf-8")).get("version", ""))
 REQUIRED = [
     "SKILL.md", "README.md", "CHANGELOG.md", "metadata.json", "LICENSE",
     "references/evidence-model.md", "references/cro-checklist.md", "references/geo-checklist.md",
@@ -16,7 +16,7 @@ REQUIRED = [
     "references/environment-adapters.md", "references/version-check.md",
     "templates/report-template.md", "templates/dashboard-data-template.ts",
     "scripts/audit_common.py", "scripts/technical_audit.py", "scripts/seo_meta_check.py",
-    "scripts/geo_audit.py", "scripts/test_evidence_audit.py", "scripts/validate_skill.py",
+    "scripts/geo_audit.py", "scripts/robots_policy.py", "scripts/test_evidence_audit.py", "scripts/validate_skill.py",
     ".github/workflows/validate-skill.yml",
 ]
 COLLECTORS = [
@@ -24,6 +24,7 @@ COLLECTORS = [
     ROOT / "scripts/technical_audit.py",
     ROOT / "scripts/seo_meta_check.py",
     ROOT / "scripts/geo_audit.py",
+    ROOT / "scripts/robots_policy.py",
 ]
 PROHIBITED = {
     "CERT_NONE": "TLS verification bypass",
@@ -75,7 +76,7 @@ for path in COLLECTORS:
             fail(f"{path.name}: {reason}: {phrase}")
 
 common = (ROOT / "scripts/audit_common.py").read_text(encoding="utf-8")
-for required in ["ssl.create_default_context", "validate_public_url", "SafeRedirectHandler", "max_bytes"]:
+for required in ["ssl.create_default_context", "validate_public_url", "_connect_checked", "SafeRedirectHandler", "max_bytes"]:
     if required not in common:
         fail(f"audit_common.py missing safety control: {required}")
 

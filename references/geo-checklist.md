@@ -8,7 +8,14 @@
 - Robots and meta directives match the publisher's intended policy.
 - Search indexing, model training and user-initiated retrieval controls are evaluated separately.
 - Canonicals, redirects, sitemap references and language alternatives are coherent.
-- JavaScript rendering limitations are declared.
+- `noindex`, `nosnippet`, `max-snippet:0` and `X-Robots-Tag` are intentional. They also limit use in generative search features.
+- JavaScript rendering limitations are declared. The bundled collectors read the HTTP response, not the rendered page.
+
+## What not to recommend for Google
+
+Google's guide to generative AI features in Search (May 2026) says these are not needed: `llms.txt` or other AI text files, content chunking, AI-specific rewriting and special schema. Chrome's Lighthouse has an experimental agentic-browsing audit that looks at `llms.txt`; that concerns browser agents, not Search. Present such files as optional experiments, never as a ranking fix.
+
+Source: https://developers.google.com/search/docs/fundamentals/ai-optimization-guide
 
 ## Entity and content clarity
 

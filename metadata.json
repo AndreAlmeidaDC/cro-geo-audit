@@ -2,7 +2,7 @@
   "name": "cro-geo-audit",
   "title": "CRO + Search/AI Discovery Evidence Audit",
   "description": "Evidence-based audit of website conversion experience, search readiness and AI-discovery signals without synthetic GEO or CRO scores.",
-  "version": "2026.09.02",
+  "version": "2026.12.26",
   "maturity": "beta",
   "origin_url": "https://github.com/AndreAlmeidaDC/cro-geo-audit",
   "origin_git_url": "https://github.com/AndreAlmeidaDC/cro-geo-audit.git",
@@ -12,11 +12,11 @@
   "declared_capabilities": {
     "network_egress": {
       "expected": true,
-      "reason": "Fetches the user-approved target website, redirects, robots.txt and sitemap over verified HTTP(S)."
+      "reason": "Fetches the user-approved target website, redirects, robots.txt and sitemap over verified HTTP(S). The update helper reads only the canonical GitHub repository."
     },
     "subprocess": {
       "expected": false,
-      "reason": "Collectors use Python standard-library HTTP clients and do not shell out."
+      "reason": "Collectors use Python standard-library HTTP clients and do not shell out. The update helper calls git only when the skill is a clone."
     },
     "dependency_install": {
       "expected": false,
@@ -31,7 +31,12 @@
     "external_mutation": "requires-explicit-authorization",
     "form_submission": "requires-explicit-authorization-and-test-data"
   },
-  "evidence_statuses": ["observed", "measured", "inferred", "not_measured"],
+  "evidence_statuses": [
+    "observed",
+    "measured",
+    "inferred",
+    "not_measured"
+  ],
   "prohibited_claims": [
     "universal GEO score",
     "ranking guarantee",
@@ -39,7 +44,7 @@
     "conversion rate without first-party data",
     "Core Web Vitals from a single request"
   ],
-  "last_standardized_at": "2026-09-02 GMT-3",
+  "last_standardized_at": "2026-12-26 GMT-3",
   "update_policy": {
     "check_upstream_on_meaningful_use": true,
     "requires_user_consent": true,

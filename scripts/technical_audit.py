@@ -10,7 +10,7 @@ from typing import Any
 
 from audit_common import FetchResult, evidence, fetch_text, join_origin, validate_public_url
 
-SCHEMA_VERSION = "3.0"
+SCHEMA_VERSION = "3.1"
 SECURITY_HEADERS = {
     "strict-transport-security": "HSTS is relevant only on HTTPS responses and should be evaluated with max-age and includeSubDomains context.",
     "content-security-policy": "Presence alone does not prove an effective policy; inspect directives and report-only versus enforced mode.",
